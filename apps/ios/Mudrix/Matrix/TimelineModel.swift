@@ -184,6 +184,8 @@ struct ChatEntry: Identifiable, Equatable {
         let senderName: String
         let text: String
         var sender = ""
+        /// The custom emoji in `text`: each ":shortcode:" with its image
+        var emotes: [String: String] = [:]
     }
 
     let id: String
@@ -203,6 +205,8 @@ struct ChatEntry: Identifiable, Equatable {
     var readAt: [String: Date] = [:]
     var sendFailed = false
     var replyTo: ReplyQuote?
+    /// Sent with "Forward"
+    var isForwarded = false
     var isEditable = false
     var allowsActions: Bool {
         switch kind {
@@ -227,7 +231,7 @@ struct ChatEntry: Identifiable, Equatable {
         case .image(let media): return media.caption ?? String(localized: "timeline.summary.image")
         case .sticker(let media): return media.body
         case .video: return String(localized: "timeline.summary.video")
-        case .audio(_, let isVoice, _): return isVoice ? String(localized: "composer.voice.record") : String(localized: "timeline.audioFile")
+        case .audio(_, let isVoice, _): return isVoice ? String(localized: "room.preview.voice") : String(localized: "timeline.audioFile")
         case .file(let media): return media.filename
         case .location: return String(localized: "timeline.locationShared")
         case .poll(let poll): return poll.question
@@ -285,6 +289,8 @@ final class TimelineModel: ObservableObject {
     @Published private(set) var typingNames: [String] = []
     @Published private(set) var typingIds: [String] = []
     @Published var sendError: String?
+    /// The last page of older messages failed or timed out; the composer offers a retry
+    @Published var loadFailed = false
     @Published private(set) var firstUnreadId: String?
     @Published private(set) var pinnedIds: Set<String> = []
     @Published private(set) var uploads: [PendingUpload] = []
@@ -377,7 +383,7 @@ final class TimelineModel: ObservableObject {
                 })
             }
         } catch {
-            sendError = error.localizedDescription
+            sendError = readableError(error)
         }
     }
 
@@ -402,7 +408,7 @@ final class TimelineModel: ObservableObject {
             try await client.reportEvent(roomId: roomId, eventId: eventId, reason: reason)
             return true
         } catch {
-            sendError = error.localizedDescription
+            sendError = readableError(error)
             return false
         }
     }
@@ -459,17 +465,27 @@ final class TimelineModel: ObservableObject {
         if historyPaused && !manual { return }
         isPaginating = true
         defer { isPaginating = false }
-        do {
-            let known = Set(entries.map(\.id))
-            reachedStart = try await timeline.paginateBack(events: 80)
-            // Entries arrive through the timeline subscription, a moment after the page is loaded
-            try? await Task.sleep(for: .milliseconds(150))
-            let added = entries.filter { !known.contains($0.id) && $0.isContent }
-            unreadable.record(added: added.count, unreadable: added.filter { if case .undecryptable = $0.kind { true } else { false } }.count)
-            historyPaused = unreadable.paused
-        } catch {
-            sendError = error.localizedDescription
+        let known = Set(entries.map(\.id))
+        // A page that fails or takes longer than 25 seconds shows a retry instead of loading forever
+        let result: Bool? = await withTaskGroup(of: Bool?.self) { group in
+            group.addTask { try? await timeline.paginateBack(events: 80) }
+            group.addTask { try? await Task.sleep(for: .seconds(25)); return nil }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
+        guard let result else {
+            // Leaving the room cancels pagination, which is not a failure
+            if !Task.isCancelled { loadFailed = true }
+            return
+        }
+        reachedStart = result
+        loadFailed = false
+        // Entries arrive through the timeline subscription, a moment after the page is loaded
+        try? await Task.sleep(for: .milliseconds(150))
+        let added = entries.filter { !known.contains($0.id) && $0.isContent }
+        unreadable.record(added: added.count, unreadable: added.filter { if case .undecryptable = $0.kind { true } else { false } }.count)
+        historyPaused = unreadable.paused
     }
 
     func send(_ text: String, html: String? = nil, emote: Bool = false, replyTo: String? = nil, mentions: Mentions? = nil) async {
@@ -491,12 +507,13 @@ final class TimelineModel: ObservableObject {
         await report { try await timeline.sendHtml(body: text, html: escaped, replyTo: replyTo) }
     }
 
-    func edit(_ entry: ChatEntry, newText: String) async {
+    /// `html` carries what the plain text can't (custom emoji, mention links); without it the core formats the Markdown
+    func edit(_ entry: ChatEntry, newText: String, html: String? = nil, mentions: Mentions? = nil) async {
         guard let timeline, let itemKey = entry.itemKey else { return }
         if entry.hasEditableCaption {
-            await report { try await timeline.editCaption(itemKey: itemKey, caption: newText) }
+            await report { try await timeline.editCaption(itemKey: itemKey, caption: newText, html: html, mentions: mentions) }
         } else {
-            await report { try await timeline.editText(itemKey: itemKey, body: newText) }
+            await report { try await timeline.editText(itemKey: itemKey, body: newText, html: html, mentions: mentions) }
         }
     }
 
@@ -909,7 +926,7 @@ final class TimelineModel: ObservableObject {
         do {
             try await work()
         } catch {
-            sendError = error.localizedDescription
+            sendError = readableError(error)
         }
     }
 
@@ -1119,6 +1136,7 @@ final class TimelineModel: ObservableObject {
         entry.thread = event.thread
         entry.shield = event.shield
         entry.replyTo = event.inReplyTo.map(Self.quote)
+        entry.isForwarded = event.forwarded
         entry.reactions = event.reactions.map {
             .init(key: $0.key, count: $0.count, reactedByMe: $0.mine, senders: $0.senders)
         }
@@ -1253,12 +1271,29 @@ final class TimelineModel: ObservableObject {
     private static func quote(_ reply: ReplyPreview) -> ChatEntry.ReplyQuote {
         switch reply {
         case .ready(let ready):
-            return .init(eventId: ready.eventId, senderName: ready.senderName ?? ready.sender, text: ready.summary,
-                         sender: ready.sender)
+            let rich: [RichBlock]? = switch ready.content {
+            case .text(let text): text.rich
+            case .notice(let notice): notice.rich
+            case .emote(let emote): emote.rich
+            default: nil
+            }
+            return .init(eventId: ready.eventId, senderName: ready.senderName ?? ready.sender,
+                         text: quoteText(ready.content) ?? ready.summary,
+                         sender: ready.sender, emotes: rich?.emoticons ?? [:])
         case .unavailable(let reply):
             return .init(eventId: reply.eventId, senderName: "", text: "")
         case .pending(let reply):
             return .init(eventId: reply.eventId, senderName: "", text: "")
+        }
+    }
+
+    /// What a reply quotes when the core's summary (a file name) isn't what the message shows
+    private static func quoteText(_ content: EntryContent) -> String? {
+        switch content {
+        case .image(let image): image.media.caption ?? String(localized: "timeline.summary.image")
+        case .video(let video): video.media.caption ?? String(localized: "timeline.summary.video")
+        case .audio(let audio) where audio.media.voice: String(localized: "room.preview.voice")
+        default: nil
         }
     }
 
@@ -1283,5 +1318,35 @@ final class TimelineModel: ObservableObject {
         case "Kicked": return L10n.plain("timeline.userKicked", name, sender)
         default: return nil
         }
+    }
+}
+
+/// A short message for `error`: network failures become a "can't reach the server" notice
+func readableError(_ error: Error) -> String {
+    let message = error.localizedDescription
+    if error is URLError || message.localizedCaseInsensitiveContains("error sending request")
+        || message.localizedCaseInsensitiveContains("timed out") {
+        return String(localized: "common.connectionFailed")
+    }
+    return message.isEmpty ? String(localized: "common.somethingWentWrong") : message
+}
+
+extension [RichBlock] {
+    /// The custom emoji in formatted text: each ":shortcode:" with its image, first one wins
+    var emoticons: [String: String] {
+        var found: [String: String] = [:]
+        func visit(_ spans: [RichSpan]) {
+            for span in spans { if let url = span.emoticon, found[span.text] == nil { found[span.text] = url } }
+        }
+        for block in self {
+            switch block {
+            case .paragraph(let paragraph): visit(paragraph.spans)
+            case .heading(let heading): visit(heading.spans)
+            case .quote(let quote): found.merge(quote.blocks.emoticons) { first, _ in first }
+            case .itemList(let list): for item in list.items { found.merge(item.emoticons) { first, _ in first } }
+            case .code, .rule: break
+            }
+        }
+        return found
     }
 }
